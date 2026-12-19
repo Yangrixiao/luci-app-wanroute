@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+
+start() {
+	/usr/bin/wanroute-sync
+}
+
+stop() {
+	/usr/bin/wanroute-sync --flush
+}
+
+reload() {
+	/usr/bin/wanroute-sync
+}
+
+restart() {
+	/usr/bin/wanroute-sync
+}

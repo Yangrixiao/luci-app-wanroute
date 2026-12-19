@@ -1,0 +1,32 @@
+#!/bin/sh
+# rpcd backend for luci-app-wanroute
+
+STATUS_FILE="/tmp/wanroute-status.json"
+
+case "$1" in
+	list)
+		printf '{"status":{},"sync":{}}\n'
+		;;
+	call)
+		case "$2" in
+			status)
+				if [ ! -f "$STATUS_FILE" ]; then
+					/usr/bin/wanroute-sync >/dev/null 2>&1
+				fi
+				if [ -f "$STATUS_FILE" ]; then
+					cat "$STATUS_FILE"
+				else
+					printf '{"updated_at":"","enabled":false,"route_count_v4":0,"route_count_v6":0,"interfaces":[],"rules":[]}\n'
+				fi
+				;;
+			sync)
+				/usr/bin/wanroute-sync >/dev/null 2>&1
+				if [ -f "$STATUS_FILE" ]; then
+					cat "$STATUS_FILE"
+				else
+					printf '{"updated_at":"","enabled":false,"route_count_v4":0,"route_count_v6":0,"interfaces":[],"rules":[]}\n'
+				fi
+				;;
+		esac
+		;;
+esac

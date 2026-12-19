@@ -1,0 +1,349 @@
+#!/bin/sh
+# wanroute-sync: Policy-free kernel route manager for OpenWrt dual/multi-WAN
+# Supports domains (DDNS-friendly), IPv4/IPv6 addresses, and CIDRs.
+# Uses routing protocol 199 so only wanroute-managed routes are touched.
+
+. /lib/functions.sh
+
+PROTO=199
+STATUS_FILE="/tmp/wanroute-status.json"
+LOCK_DIR="/var/lock/wanroute.lock"
+DESIRED_V4="/tmp/wanroute-desired-v4.$$"
+DESIRED_V6="/tmp/wanroute-desired-v6.$$"
+RULES_JSON="/tmp/wanroute-rules-json.$$"
+
+cleanup() {
+	rm -f "$DESIRED_V4" "$DESIRED_V6" "$RULES_JSON"
+	rmdir "$LOCK_DIR" 2>/dev/null
+}
+
+# Acquire non-blocking lock (wait up to 10s)
+acquire_lock() {
+	local i=0
+	mkdir -p /var/lock
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		i=$((i + 1))
+		[ "$i" -ge 20 ] && exit 0
+		sleep 0.5 2>/dev/null || sleep 1
+	done
+	trap cleanup EXIT INT TERM
+}
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g' | tr '\n' ' '
+}
+
+update_cron() {
+	local enabled="$1"
+	local interval="$2"
+	local cur new_cron
+
+	cur="$(crontab -l 2>/dev/null | grep -v '# wanroute-sync' || true)"
+	if [ "$enabled" = "1" ] && [ -n "$interval" ] && [ "$interval" -gt 0 ] 2>/dev/null; then
+		[ "$interval" -gt 59 ] && interval=59
+		if [ -n "$cur" ]; then
+			new_cron="$(printf '%s\n*/%s * * * * /usr/bin/wanroute-sync >/dev/null 2>&1 # wanroute-sync\n' "$cur" "$interval")"
+		else
+			new_cron="$(printf '*/%s * * * * /usr/bin/wanroute-sync >/dev/null 2>&1 # wanroute-sync\n' "$interval")"
+		fi
+	else
+		new_cron="$cur"
+	fi
+
+	if [ "$(crontab -l 2>/dev/null || true)" != "$new_cron" ]; then
+		if [ -n "$new_cron" ]; then
+			printf '%s\n' "$new_cron" | crontab -
+		else
+			crontab -r 2>/dev/null || true
+		fi
+		/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
+	fi
+}
+
+flush_routes() {
+	ip -4 route flush proto "$PROTO" 2>/dev/null || true
+	ip -6 route flush proto "$PROTO" 2>/dev/null || true
+}
+
+is_ipv4_or_cidr() {
+	echo "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$'
+}
+
+is_ipv6_or_cidr() {
+	echo "$1" | grep -q ':'
+}
+
+normalize_v4() {
+	case "$1" in
+		*/*) echo "$1" ;;
+		*)   echo "$1/32" ;;
+	esac
+}
+
+normalize_v6() {
+	case "$1" in
+		*/*) echo "$1" ;;
+		*)   echo "$1/128" ;;
+	esac
+}
+
+resolve_domain_v4() {
+	local domain="$1" dns="$2" out
+	if [ -n "$dns" ]; then
+		out="$(nslookup -type=A "$domain" "$dns" 2>/dev/null || true)"
+	else
+		out="$(nslookup -type=A "$domain" 2>/dev/null || true)"
+	fi
+	printf '%s\n' "$out" | awk '
+		/^Name:/ { in_ans=1; next }
+		in_ans && /^Address( [0-9]+)?:/ {
+			ip=$NF
+			if (ip ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) print ip
+		}
+	' | sort -u
+}
+
+resolve_domain_v6() {
+	local domain="$1" dns="$2" out
+	if [ -n "$dns" ]; then
+		out="$(nslookup -type=AAAA "$domain" "$dns" 2>/dev/null || true)"
+	else
+		out="$(nslookup -type=AAAA "$domain" 2>/dev/null || true)"
+	fi
+	printf '%s\n' "$out" | awk '
+		/^Name:/ { in_ans=1; next }
+		in_ans && /^Address( [0-9]+)?:/ {
+			ip=$NF
+			if (ip ~ /:/ && ip !~ /^::ffff:/) print ip
+		}
+	' | sort -u
+}
+
+get_iface_info() {
+	local iface="$1"
+	local st
+	st="$(ifstatus "$iface" 2>/dev/null)" || return 1
+	IF_UP="$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)"
+	IF_DEV="$(printf '%s' "$st" | jsonfilter -e '@.l3_device' 2>/dev/null)"
+	IF_V4_SRC="$(printf '%s' "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+	IF_V4_GW="$(printf '%s' "$st" | jsonfilter -e '@.route[0].nexthop' 2>/dev/null)"
+	if [ -z "$IF_V4_GW" ] && [ -n "$IF_DEV" ]; then
+		IF_V4_GW="$(ip -4 route show dev "$IF_DEV" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}')"
+	fi
+	IF_V6_SRC=""
+	IF_V6_GW=""
+	if [ -n "$IF_DEV" ]; then
+		IF_V6_SRC="$(ip -6 addr show dev "$IF_DEV" scope global 2>/dev/null | awk '/inet6 /{print $2; exit}' | cut -d/ -f1)"
+		IF_V6_GW="$(ip -6 route show dev "$IF_DEV" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}')"
+	fi
+}
+
+build_interfaces_json() {
+	local first=1
+	printf '['
+	for iface in $(uci show network 2>/dev/null | awk -F'[.=]' '$3=="interface" {print $2}'); do
+		case "$iface" in
+			loopback|lan|wg*|docker*) continue ;;
+		esac
+		get_iface_info "$iface" || continue
+		[ "$first" = "0" ] && printf ','
+		first=0
+		printf '{"name":"%s","up":%s,"device":"%s","ipv4":"%s","ipv6":"%s"}' \
+			"$(json_escape "$iface")" \
+			"$([ "$IF_UP" = "true" ] && echo true || echo false)" \
+			"$(json_escape "${IF_DEV:-}")" \
+			"$(json_escape "${IF_V4_SRC:-}")" \
+			"$(json_escape "${IF_V6_SRC:-}")"
+	done
+	printf ']'
+}
+
+FIRST_RULE_JSON=1
+
+append_rule_json() {
+	local section="$1" name="$2" ren="$3" target="$4" iface="$5" family="$6" status="$7" rv4="$8" rv6="$9" adev="${10}"
+	[ "$FIRST_RULE_JSON" = "0" ] && printf ',' >> "$RULES_JSON"
+	FIRST_RULE_JSON=0
+	printf '{"section":"%s","name":"%s","enabled":%s,"target":"%s","interface":"%s","family":"%s","status":"%s","resolved_v4":"%s","resolved_v6":"%s","actual_dev":"%s"}' \
+		"$(json_escape "$section")" \
+		"$(json_escape "$name")" \
+		"$([ "$ren" = "1" ] && echo true || echo false)" \
+		"$(json_escape "$target")" \
+		"$(json_escape "$iface")" \
+		"$(json_escape "$family")" \
+		"$(json_escape "$status")" \
+		"$(json_escape "$rv4")" \
+		"$(json_escape "$rv6")" \
+		"$(json_escape "$adev")" >> "$RULES_JSON"
+}
+
+process_rule() {
+	local section="$1"
+	local ren name target iface family rule_dns dns
+	config_get ren "$section" enabled "1"
+	config_get name "$section" name "$section"
+	config_get target "$section" target ""
+	config_get iface "$section" interface ""
+	config_get family "$section" family "ipv4"
+	config_get rule_dns "$section" dns_server ""
+	dns="${rule_dns:-$GLOBAL_DNS}"
+
+	if [ "$GLOBAL_ENABLED" != "1" ] || [ "$ren" != "1" ]; then
+		append_rule_json "$section" "$name" "$ren" "$target" "$iface" "$family" "disabled" "" "" ""
+		return 0
+	fi
+
+	if [ -z "$target" ] || [ -z "$iface" ]; then
+		append_rule_json "$section" "$name" "$ren" "$target" "$iface" "$family" "invalid" "" "" ""
+		return 0
+	fi
+
+	get_iface_info "$iface"
+	if [ "$IF_UP" != "true" ] || [ -z "$IF_DEV" ]; then
+		append_rule_json "$section" "$name" "$ren" "$target" "$iface" "$family" "iface_down" "" "" ""
+		return 0
+	fi
+
+	local tokens tok ip r4="" r6="" applied=0 first_v4="" first_v6=""
+	tokens="$(printf '%s' "$target" | tr ',;' '  ')"
+
+	for tok in $tokens; do
+		[ -z "$tok" ] && continue
+		if is_ipv4_or_cidr "$tok"; then
+			if [ "$family" = "ipv4" ] || [ "$family" = "both" ]; then
+				local pfx="$(normalize_v4 "$tok")"
+				if [ -n "$IF_V4_GW" ] && [ -n "$IF_V4_SRC" ]; then
+					ip -4 route replace "$pfx" via "$IF_V4_GW" dev "$IF_DEV" src "$IF_V4_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+				elif [ -n "$IF_V4_SRC" ]; then
+					ip -4 route replace "$pfx" dev "$IF_DEV" src "$IF_V4_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+				else
+					ip -4 route replace "$pfx" dev "$IF_DEV" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+				fi
+				echo "$pfx" >> "$DESIRED_V4"
+				r4="${r4:+$r4, }$tok"
+				[ -z "$first_v4" ] && first_v4="${tok%%/*}"
+			fi
+		elif is_ipv6_or_cidr "$tok"; then
+			if [ "$family" = "ipv6" ] || [ "$family" = "both" ]; then
+				local pfx6="$(normalize_v6 "$tok")"
+				if [ -n "$IF_V6_GW" ] && [ -n "$IF_V6_SRC" ]; then
+					ip -6 route replace "$pfx6" via "$IF_V6_GW" dev "$IF_DEV" src "$IF_V6_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+				elif [ -n "$IF_V6_SRC" ]; then
+					ip -6 route replace "$pfx6" dev "$IF_DEV" src "$IF_V6_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+				fi
+				echo "$pfx6" >> "$DESIRED_V6"
+				r6="${r6:+$r6, }$tok"
+				[ -z "$first_v6" ] && first_v6="${tok%%/*}"
+			fi
+		else
+			# Domain name
+			if [ "$family" = "ipv4" ] || [ "$family" = "both" ]; then
+				for ip in $(resolve_domain_v4 "$tok" "$dns"); do
+					local pfx="$ip/32"
+					if [ -n "$IF_V4_GW" ] && [ -n "$IF_V4_SRC" ]; then
+						ip -4 route replace "$pfx" via "$IF_V4_GW" dev "$IF_DEV" src "$IF_V4_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+					elif [ -n "$IF_V4_SRC" ]; then
+						ip -4 route replace "$pfx" dev "$IF_DEV" src "$IF_V4_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+					else
+						ip -4 route replace "$pfx" dev "$IF_DEV" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+					fi
+					echo "$pfx" >> "$DESIRED_V4"
+					r4="${r4:+$r4, }$ip"
+					[ -z "$first_v4" ] && first_v4="$ip"
+				done
+			fi
+			if [ "$family" = "ipv6" ] || [ "$family" = "both" ]; then
+				for ip in $(resolve_domain_v6 "$tok" "$dns"); do
+					local pfx6="$ip/128"
+					if [ -n "$IF_V6_GW" ] && [ -n "$IF_V6_SRC" ]; then
+						ip -6 route replace "$pfx6" via "$IF_V6_GW" dev "$IF_DEV" src "$IF_V6_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+					elif [ -n "$IF_V6_SRC" ]; then
+						ip -6 route replace "$pfx6" dev "$IF_DEV" src "$IF_V6_SRC" proto "$PROTO" 2>/dev/null && applied=$((applied + 1))
+					fi
+					echo "$pfx6" >> "$DESIRED_V6"
+					r6="${r6:+$r6, }$ip"
+					[ -z "$first_v6" ] && first_v6="$ip"
+				done
+			fi
+		fi
+	done
+
+	local actual_dev=""
+	if [ -n "$first_v4" ]; then
+		actual_dev="$(ip -4 route get "$first_v4" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+	elif [ -n "$first_v6" ]; then
+		actual_dev="$(ip -6 route get "$first_v6" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+	fi
+
+	local st_str="active"
+	if [ "$applied" -eq 0 ]; then
+		st_str="unresolved"
+	fi
+	append_rule_json "$section" "$name" "$ren" "$target" "$iface" "$family" "$st_str" "$r4" "$r6" "$actual_dev"
+}
+
+prune_stale_routes() {
+	local dst pfx
+	for dst in $(ip -4 route show proto "$PROTO" 2>/dev/null | awk '{print $1}'); do
+		pfx="$(normalize_v4 "$dst")"
+		if ! grep -qxF "$pfx" "$DESIRED_V4" 2>/dev/null; then
+			ip -4 route del "$dst" proto "$PROTO" 2>/dev/null || true
+		fi
+	done
+	for dst in $(ip -6 route show proto "$PROTO" 2>/dev/null | awk '{print $1}'); do
+		pfx="$(normalize_v6 "$dst")"
+		if ! grep -qxF "$pfx" "$DESIRED_V6" 2>/dev/null; then
+			ip -6 route del "$dst" proto "$PROTO" 2>/dev/null || true
+		fi
+	done
+}
+
+main() {
+	acquire_lock
+	: > "$DESIRED_V4"
+	: > "$DESIRED_V6"
+	: > "$RULES_JSON"
+
+	if [ "${1:-}" = "--flush" ]; then
+		flush_routes
+		update_cron 0 0
+		local now ifaces
+		now="$(date '+%Y-%m-%d %H:%M:%S')"
+		ifaces="$(build_interfaces_json)"
+		printf '{"updated_at":"%s","enabled":false,"route_count_v4":0,"route_count_v6":0,"interfaces":%s,"rules":[]}\n' \
+			"$now" "$ifaces" > "${STATUS_FILE}.tmp"
+		mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+		exit 0
+	fi
+
+	config_load wanroute
+	config_get GLOBAL_ENABLED main enabled "0"
+	config_get GLOBAL_DNS main dns_server "180.184.1.1"
+	config_get GLOBAL_INTERVAL main sync_interval "5"
+
+	update_cron "$GLOBAL_ENABLED" "$GLOBAL_INTERVAL"
+
+	if [ "$GLOBAL_ENABLED" != "1" ]; then
+		flush_routes
+	fi
+
+	config_foreach process_rule rule
+	prune_stale_routes
+
+	local cnt4 cnt6 now ifaces
+	cnt4="$(ip -4 route show proto "$PROTO" 2>/dev/null | wc -l | tr -d ' ')"
+	cnt6="$(ip -6 route show proto "$PROTO" 2>/dev/null | wc -l | tr -d ' ')"
+	now="$(date '+%Y-%m-%d %H:%M:%S')"
+	ifaces="$(build_interfaces_json)"
+
+	printf '{"updated_at":"%s","enabled":%s,"route_count_v4":%s,"route_count_v6":%s,"interfaces":%s,"rules":[%s]}\n' \
+		"$now" \
+		"$([ "$GLOBAL_ENABLED" = "1" ] && echo true || echo false)" \
+		"${cnt4:-0}" \
+		"${cnt6:-0}" \
+		"$ifaces" \
+		"$(cat "$RULES_JSON")" > "${STATUS_FILE}.tmp"
+	mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+}
+
+main "$@"

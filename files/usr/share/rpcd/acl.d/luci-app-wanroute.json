@@ -1,0 +1,17 @@
+{
+	"luci-app-wanroute": {
+		"description": "Grant access to WAN domain/IP route management",
+		"read": {
+			"uci": [ "wanroute" ],
+			"ubus": {
+				"luci.wanroute": [ "status", "sync" ]
+			}
+		},
+		"write": {
+			"uci": [ "wanroute" ],
+			"ubus": {
+				"luci.wanroute": [ "sync" ]
+			}
+		}
+	}
+}

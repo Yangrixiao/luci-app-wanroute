@@ -1,0 +1,18 @@
+config global 'main'
+	option enabled '1'
+	option dns_server '223.5.5.5'
+	option sync_interval '5'
+
+config rule 'example_domain'
+	option enabled '0'
+	option name 'example-domain'
+	option target 'example.com'
+	option interface 'wan'
+	option family 'ipv4'
+
+config rule 'example_ip'
+	option enabled '0'
+	option name 'example-ip'
+	option target '1.1.1.1, 8.8.8.8/32'
+	option interface 'wan'
+	option family 'ipv4'

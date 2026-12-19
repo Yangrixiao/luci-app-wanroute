@@ -1,0 +1,14 @@
+{
+	"admin/network/wanroute": {
+		"title": "WAN 域名路由",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "wanroute/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-wanroute" ],
+			"uci": { "wanroute": true }
+		}
+	}
+}
