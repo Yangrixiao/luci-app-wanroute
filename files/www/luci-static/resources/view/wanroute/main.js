@@ -205,7 +205,7 @@ return view.extend({
 
 	handleSaveApply: function(ev, mode) {
 		return this.handleSave(ev).then(function() {
-			return uci.apply();
+			return ui.changes.apply(mode == '0');
 		}).then(function() {
 			return callSync();
 		}).then(function() {

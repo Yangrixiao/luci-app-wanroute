@@ -24,6 +24,12 @@ ssh -o StrictHostKeyChecking=accept-new "$TARGET" '
   chmod 755 /usr/bin/wanroute-sync /etc/init.d/wanroute /etc/hotplug.d/iface/95-wanroute /usr/libexec/rpcd/luci.wanroute
   chmod 644 /etc/config/wanroute /usr/share/luci/menu.d/luci-app-wanroute.json /usr/share/rpcd/acl.d/luci-app-wanroute.json /www/luci-static/resources/view/wanroute/main.js
   /etc/init.d/wanroute enable
+  if [ -f /etc/config/ucitrack ]; then
+    uci -q delete ucitrack.wanroute || true
+    uci set ucitrack.wanroute='wanroute'
+    uci set ucitrack.wanroute.init='wanroute'
+    uci commit ucitrack
+  fi
   /etc/init.d/rpcd restart
   rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
   /usr/bin/wanroute-sync
